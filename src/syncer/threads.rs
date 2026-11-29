@@ -28,7 +28,8 @@ pub async fn sync_thread(
         archived: Set(metadata.map_or(false, |m| m.archived)),
         auto_archive_duration: Set(auto_archive_duration),
         locked: Set(metadata.map_or(false, |m| m.locked)),
-        r#type: Set(format!("{:?}", t.kind)),
+        // Matches the discord.py names stored by Metricity, e.g. "public_thread".
+        r#type: Set(t.kind.name().to_string()),
     })
     .on_conflict(
         sea_orm::sea_query::OnConflict::column(thread::Column::Id)

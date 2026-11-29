@@ -3,14 +3,36 @@ use serenity::all::{Member, UserPublicFlags};
 use chrono::FixedOffset;
 use crate::models::user;
 
+/// Public flag names and bits as Metricity stored them (discord.py's `PublicUserFlags`).
+///
+/// Serenity names these flags differently, so they are mapped by bit value.
+const PUBLIC_FLAGS: [(&str, u32); 17] = [
+    ("staff", 1 << 0),
+    ("partner", 1 << 1),
+    ("hypesquad", 1 << 2),
+    ("bug_hunter", 1 << 3),
+    ("hypesquad_bravery", 1 << 6),
+    ("hypesquad_brilliance", 1 << 7),
+    ("hypesquad_balance", 1 << 8),
+    ("early_supporter", 1 << 9),
+    ("team_user", 1 << 10),
+    ("system", 1 << 12),
+    ("bug_hunter_level_2", 1 << 14),
+    ("verified_bot", 1 << 16),
+    ("verified_bot_developer", 1 << 17),
+    ("discord_certified_moderator", 1 << 18),
+    ("bot_http_interactions", 1 << 19),
+    ("spammer", 1 << 20),
+    ("active_developer", 1 << 22),
+];
+
+/// Serialise every public flag as a boolean, including those which are unset.
 pub fn user_flags_to_json(flags: Option<UserPublicFlags>) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    if let Some(f) = flags {
-        for (name, _) in f.iter_names() {
-            let key = name.to_lowercase();
-            map.insert(key, serde_json::Value::Bool(true));
-        }
-    }
+    let bits = flags.map_or(0, |f| f.bits());
+    let map = PUBLIC_FLAGS
+        .iter()
+        .map(|&(name, bit)| (name.to_string(), serde_json::Value::Bool(bits & bit != 0)))
+        .collect();
     serde_json::Value::Object(map)
 }
 
@@ -56,4 +78,31 @@ pub async fn upsert_member(db: &sea_orm::DatabaseConnection, member: &Member, st
         .exec(db)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_flags_are_all_false() {
+        let json = user_flags_to_json(None);
+        let map = json.as_object().unwrap();
+        assert_eq!(map.len(), PUBLIC_FLAGS.len());
+        assert!(map.values().all(|v| v == false));
+    }
+
+    #[test]
+    fn flags_use_metricity_names() {
+        // Bits as received from Discord: HypeSquad Bravery, spammer and active developer.
+        let flags: UserPublicFlags =
+            serde_json::from_value(serde_json::json!((1 << 6) | (1 << 20) | (1 << 22))).unwrap();
+        let json = user_flags_to_json(Some(flags));
+        let set: Vec<&str> = PUBLIC_FLAGS
+            .iter()
+            .map(|&(name, _)| name)
+            .filter(|&name| json[name] == true)
+            .collect();
+        assert_eq!(set, ["hypesquad_bravery", "spammer", "active_developer"]);
+    }
 }
