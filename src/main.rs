@@ -1,3 +1,4 @@
+mod cache;
 mod config;
 mod database;
 mod models;
@@ -11,7 +12,15 @@ use std::sync::Arc;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Time between full channel and thread syncs.
+const FULL_CHANNEL_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 pub struct BotData {
+    pub channel_cache: crate::cache::ChannelCache,
+    pub known_users: crate::cache::KnownUsers,
     pub config: crate::config::Config,
     pub db: sea_orm::DatabaseConnection,
     pub last_event_received: AtomicU64,
@@ -42,6 +51,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (channel_sync_in_progress_tx, channel_sync_in_progress_rx) = tokio::sync::watch::channel(false);
 
     let bot_data = Arc::new(BotData {
+        channel_cache: Default::default(),
+        known_users: Default::default(),
         config: config.clone(),
         db,
         last_event_received: AtomicU64::new(chrono::Utc::now().timestamp() as u64),
@@ -66,24 +77,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if guild.id.get() == data.config.bot.guild_id {
                         let is_synced = data.is_synced.swap(true, std::sync::atomic::Ordering::Relaxed);
                         if !is_synced {
-                            let db = data.db.clone();
                             let ctx = ctx.clone();
-                            let config = data.config.clone();
                             let data_arc = data.clone();
-                            let sync_complete_tx = data.sync_process_complete_tx.clone();
-                            let chan_sync_tx = data.channel_sync_in_progress_tx.clone();
-                            let guild = guild.clone();
+                            let guild_id = guild.id;
 
                             tokio::spawn(async move {
-                                info!("Starting background startup sync for guild {}", guild.id);
-                                let partial_guild = guild.id.to_partial_guild(&ctx.http).await.expect("Failed to convert Guild to PartialGuild");
-                                if let Err(e) = crate::syncer::sync_channels(&db, &ctx, &partial_guild, &config, &chan_sync_tx).await {
+                                info!("Starting background startup sync for guild {}", guild_id);
+                                let partial_guild = guild_id.to_partial_guild(&ctx.http).await.expect("Failed to convert Guild to PartialGuild");
+                                let channel_result = crate::syncer::sync_channels(&data_arc.db, &ctx, &partial_guild, &data_arc.config, &data_arc.channel_cache).await;
+                                // Release the waiting message handlers even when the sync fails.
+                                let _ = data_arc.channel_sync_in_progress_tx.send(true);
+                                if let Err(e) = channel_result {
                                     error!("Error syncing channels on startup: {e}");
                                 }
-                                if let Err(e) = crate::syncer::sync_users(&db, &ctx, &guild, &config, &data_arc, &sync_complete_tx).await {
+                                if let Err(e) = crate::syncer::sync_users(&data_arc.db, &ctx, guild_id, &data_arc.config, &data_arc, &data_arc.sync_process_complete_tx).await {
                                     error!("Error syncing users on startup: {e}");
                                 }
+                                let _ = data_arc.sync_process_complete_tx.send(true);
                                 info!("Startup sync finished.");
+
+                                // Correct any state that the gateway events missed.
+                                let mut interval = tokio::time::interval_at(
+                                    tokio::time::Instant::now() + FULL_CHANNEL_SYNC_INTERVAL,
+                                    FULL_CHANNEL_SYNC_INTERVAL,
+                                );
+                                loop {
+                                    interval.tick().await;
+                                    match guild_id.to_partial_guild(&ctx.http).await {
+                                        Ok(partial_guild) => {
+                                            if let Err(e) = crate::syncer::sync_channels(&data_arc.db, &ctx, &partial_guild, &data_arc.config, &data_arc.channel_cache).await {
+                                                error!("Error syncing channels on timer: {e}");
+                                            }
+                                        }
+                                        Err(e) => error!("Error fetching guild on timer: {e}"),
+                                    }
+                                }
                             });
                         }
                     }

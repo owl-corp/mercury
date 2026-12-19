@@ -5,10 +5,10 @@ use crate::models::thread;
 use serenity::all::{AutoArchiveDuration, GuildChannel};
 use chrono::FixedOffset;
 
-pub async fn sync_thread(
-    db: &DatabaseConnection,
-    t: &GuildChannel,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+/// Number of rows in one bulk statement. Postgres allows 65535 bind parameters.
+const BATCH_SIZE: usize = 1000;
+
+fn thread_model(t: &GuildChannel) -> thread::ActiveModel {
     let metadata = t.thread_metadata.as_ref();
     let created_at: chrono::DateTime<FixedOffset> = metadata.and_then(|m| m.create_timestamp).map_or_else(|| chrono::Utc::now().into(), |ts| (*ts).into());
     let auto_archive_duration = metadata.map_or(0, |m| match m.auto_archive_duration {
@@ -20,7 +20,7 @@ pub async fn sync_thread(
         _ => 0,
     });
 
-    thread::Entity::insert(thread::ActiveModel {
+    thread::ActiveModel {
         id: Set(t.id.to_string()),
         parent_channel_id: Set(t.parent_id.map_or_else(String::new, |id| id.to_string())),
         created_at: Set(created_at),
@@ -30,15 +30,38 @@ pub async fn sync_thread(
         locked: Set(metadata.map_or(false, |m| m.locked)),
         // Matches the discord.py names stored by Metricity, e.g. "public_thread".
         r#type: Set(t.kind.name().to_string()),
-    })
-    .on_conflict(
-        sea_orm::sea_query::OnConflict::column(thread::Column::Id)
-            .update_columns([thread::Column::Name, thread::Column::Archived, thread::Column::AutoArchiveDuration, thread::Column::Locked, thread::Column::Type])
-            .to_owned()
-    )
-    .exec(db)
-    .await?;
+    }
+}
 
+fn thread_conflict() -> sea_orm::sea_query::OnConflict {
+    sea_orm::sea_query::OnConflict::column(thread::Column::Id)
+        .update_columns([thread::Column::Name, thread::Column::Archived, thread::Column::AutoArchiveDuration, thread::Column::Locked, thread::Column::Type])
+        .to_owned()
+}
+
+pub async fn sync_thread(
+    db: &DatabaseConnection,
+    t: &GuildChannel,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    thread::Entity::insert(thread_model(t))
+        .on_conflict(thread_conflict())
+        .exec(db)
+        .await?;
+
+    Ok(())
+}
+
+/// Writes many threads with one statement for each batch.
+pub async fn sync_threads(
+    db: &DatabaseConnection,
+    threads: &[&GuildChannel],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    for batch in threads.chunks(BATCH_SIZE) {
+        thread::Entity::insert_many(batch.iter().map(|t| thread_model(t)))
+            .on_conflict(thread_conflict())
+            .exec(db)
+            .await?;
+    }
     Ok(())
 }
 

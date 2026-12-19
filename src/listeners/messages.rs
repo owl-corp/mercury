@@ -2,7 +2,8 @@ use crate::BotData;
 use crate::models::{message, user};
 use chrono::FixedOffset;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
-use serenity::all::{ChannelType, MessageType, FullEvent, Message};
+use crate::cache::ChannelInfo;
+use serenity::all::{MessageType, FullEvent, Message};
 use super::utils::wait_for_watch;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -43,33 +44,53 @@ async fn handle_new_message(
     wait_for_watch(&data.channel_sync_in_progress_rx).await;
     
     let author_id = new_message.author.id.to_string();
-    if user::Entity::find_by_id(&author_id).one(&data.db).await?.is_none() {
-        return Ok(());
+    if !data.known_users.contains(new_message.author.id.get()) {
+        if user::Entity::find_by_id(&author_id).one(&data.db).await?.is_none() {
+            return Ok(());
+        }
+        data.known_users.insert(new_message.author.id.get());
     }
-    
-    let serenity::all::Channel::Guild(guild_channel) = new_message.channel(&ctx.http).await? else {
-        return Ok(());
+
+    // The channel cache avoids a request to the Discord API for each message.
+    let info = match data.channel_cache.get(new_message.channel_id) {
+        Some(info) => info,
+        None => {
+            let serenity::all::Channel::Guild(guild_channel) = new_message.channel(&ctx.http).await? else {
+                return Ok(());
+            };
+            let info = ChannelInfo { kind: guild_channel.kind, parent_id: guild_channel.parent_id };
+
+            if let Some(parent_id) = guild_channel.parent_id {
+                if data.config.bot.ignore_categories.contains(&parent_id.get()) {
+                    return Ok(());
+                }
+            }
+
+            if info.is_thread() {
+                crate::syncer::threads::sync_thread(&data.db, &guild_channel).await?;
+            } else {
+                crate::syncer::channels::upsert_channel(&data.db, &guild_channel, &data.config).await?;
+            }
+            data.channel_cache.insert(guild_channel.id, info);
+            info
+        }
     };
 
-    if let Some(parent_id) = guild_channel.parent_id {
+    if let Some(parent_id) = info.parent_id {
         if data.config.bot.ignore_categories.contains(&parent_id.get()) {
             return Ok(());
         }
     }
-    
-    let from_thread = matches!(guild_channel.kind, ChannelType::NewsThread | ChannelType::PublicThread | ChannelType::PrivateThread);
-    
-    if from_thread {
-        crate::syncer::threads::sync_thread(&data.db, &guild_channel).await?;
-    }
+
+    let from_thread = info.is_thread();
 
     let channel_id = if from_thread {
-        guild_channel.parent_id.unwrap_or(guild_channel.id).to_string()
+        info.parent_id.unwrap_or(new_message.channel_id).to_string()
     } else {
-        guild_channel.id.to_string()
+        new_message.channel_id.to_string()
     };
-    
-    let thread_id = if from_thread { Some(guild_channel.id.to_string()) } else { None };
+
+    let thread_id = if from_thread { Some(new_message.channel_id.to_string()) } else { None };
     let digest_hex = format!("{:x}", md5::compute(new_message.content.as_bytes()));
     let created_at: chrono::DateTime<FixedOffset> = (*new_message.timestamp).into();
     let msg_id = new_message.id.to_string();

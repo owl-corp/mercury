@@ -8,7 +8,7 @@ use super::utils::wait_for_watch;
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 pub async fn handle_event(
-    ctx: &serenity::prelude::Context,
+    _ctx: &serenity::prelude::Context,
     event: &FullEvent,
     data: &BotData,
 ) -> Result<(), Error> {
@@ -32,18 +32,12 @@ pub async fn handle_event(
                     .await?;
             }
         }
-        FullEvent::GuildMemberUpdate { new, event, .. } => {
+        FullEvent::GuildMemberUpdate { event, .. } => {
             let guild_id = event.guild_id;
             if guild_id.get() == data.config.bot.guild_id {
                 wait_for_watch(&data.sync_process_complete_rx).await;
                 
-                let member = if let Some(m) = new {
-                    m.clone()
-                } else {
-                    ctx.http.get_member(guild_id, event.user.id).await?
-                };
-                
-                crate::syncer::upsert_member(&data.db, &member, data.config.bot.staff_role_id).await?;
+                crate::syncer::upsert_member_update(&data.db, event, data.config.bot.staff_role_id).await?;
             }
         }
         _ => {}
