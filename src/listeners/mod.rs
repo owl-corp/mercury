@@ -24,6 +24,10 @@ pub async fn event_handler(
     messages::handle_event(ctx, event, data).await?;
 
     if let FullEvent::GuildMembersChunk { chunk } = event {
+        // Clone only the chunks that the startup sync requested.
+        if chunk.nonce.as_deref() != Some("startup_sync") {
+            return Ok(());
+        }
         let tx_lock = data.member_chunk_tx.lock().await;
         if let Some(tx) = &*tx_lock {
             let _ = tx.send(chunk.clone()).await;

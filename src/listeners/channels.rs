@@ -1,46 +1,45 @@
 use crate::BotData;
-use serenity::all::{FullEvent, GuildId};
-use tracing::info;
+use crate::cache::ChannelInfo;
+use crate::syncer::channels::{mark_channel_deleted, upsert_channel, upsert_thread};
+use serenity::all::FullEvent;
+use tracing::debug;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+/// Applies each channel or thread event to the database and the channel cache.
+/// A full guild sync runs only at startup and on a timer.
 pub async fn handle_event(
-    ctx: &serenity::prelude::Context,
+    _ctx: &serenity::prelude::Context,
     event: &FullEvent,
     data: &BotData,
 ) -> Result<(), Error> {
     match event {
-        FullEvent::ChannelCreate { channel } => {
-            sync_on_change(ctx, channel.guild_id, data, "Channel created").await?;
+        FullEvent::ChannelCreate { channel } | FullEvent::ChannelUpdate { new: channel, .. } => {
+            if channel.guild_id.get() == data.config.bot.guild_id {
+                debug!("Channel {} changed. Updating database record.", channel.id);
+                data.channel_cache.insert(channel.id, ChannelInfo { kind: channel.kind, parent_id: channel.parent_id });
+                upsert_channel(&data.db, channel, &data.config).await?;
+            }
         }
         FullEvent::ChannelDelete { channel, .. } => {
-            sync_on_change(ctx, channel.guild_id, data, "Channel deleted").await?;
+            if channel.guild_id.get() == data.config.bot.guild_id {
+                debug!("Channel {} deleted. Updating database record.", channel.id);
+                data.channel_cache.remove(channel.id);
+                mark_channel_deleted(&data.db, channel).await?;
+            }
         }
-        FullEvent::ChannelUpdate { new, .. } => {
-            sync_on_change(ctx, new.guild_id, data, "Channel updated").await?;
+        FullEvent::ThreadCreate { thread } | FullEvent::ThreadUpdate { new: thread, .. } => {
+            if thread.guild_id.get() == data.config.bot.guild_id {
+                debug!("Thread {} changed. Updating database record.", thread.id);
+                upsert_thread(&data.db, &data.channel_cache, thread, &data.config).await?;
+            }
         }
-        FullEvent::ThreadCreate { thread } => {
-            sync_on_change(ctx, thread.guild_id, data, "Thread created").await?;
-        }
-        FullEvent::ThreadUpdate { new, .. } => {
-            sync_on_change(ctx, new.guild_id, data, "Thread updated").await?;
+        FullEvent::ThreadDelete { thread, .. } => {
+            if thread.guild_id.get() == data.config.bot.guild_id {
+                data.channel_cache.remove(thread.id);
+            }
         }
         _ => {}
-    }
-    Ok(())
-}
-
-async fn sync_on_change(
-    ctx: &serenity::prelude::Context,
-    guild_id: GuildId,
-    data: &BotData,
-    reason: &str,
-) -> Result<(), Error> {
-    if guild_id.get() == data.config.bot.guild_id {
-        if let Ok(guild) = ctx.http.get_guild(guild_id).await {
-            info!("{}. Syncing channels...", reason);
-            crate::syncer::sync_channels(&data.db, ctx, &guild, &data.config, &data.channel_sync_in_progress_tx).await?;
-        }
     }
     Ok(())
 }

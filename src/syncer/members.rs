@@ -1,7 +1,7 @@
 use sea_orm::{
     DatabaseConnection, EntityTrait, QueryFilter, ColumnTrait, QuerySelect
 };
-use serenity::all::Guild;
+use serenity::all::GuildId;
 use serenity::gateway::ChunkGuildFilter;
 use tracing::{error, info};
 use crate::models::user;
@@ -9,15 +9,18 @@ use super::flags::member_to_active_model;
 use std::collections::HashSet;
 use futures::StreamExt;
 
+/// Longest wait for one member chunk from the gateway.
+const CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 pub async fn sync_users(
     db: &DatabaseConnection,
     ctx: &serenity::prelude::Context,
-    guild: &Guild,
+    guild_id: GuildId,
     config: &crate::config::Config,
     data: &crate::BotData,
     sync_process_complete_tx: &tokio::sync::watch::Sender<bool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    info!("Beginning user synchronisation process for guild {}", guild.id);
+    info!("Beginning user synchronisation process for guild {}", guild_id);
 
     // Shrink buffer size to 20 to limit in-flight member data in RAM
     let (tx, mut rx) = tokio::sync::mpsc::channel(20);
@@ -28,7 +31,7 @@ pub async fn sync_users(
 
     // Request all members via Gateway
     ctx.shard.chunk_guild(
-        guild.id,
+        guild_id,
         None,
         false, // Don't request presences
         ChunkGuildFilter::Query("".to_string()),
@@ -40,7 +43,13 @@ pub async fn sync_users(
     let mut total_found = 0;
     let mut received_chunks = 0;
 
-    while let Some(chunk) = rx.recv().await {
+    let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = async {
+    loop {
+        let chunk = match tokio::time::timeout(CHUNK_TIMEOUT, rx.recv()).await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => return Err("Member chunk channel closed before the last chunk".into()),
+            Err(_) => return Err("Timed out while waiting for a member chunk".into()),
+        };
         if chunk.nonce.as_deref() != Some("startup_sync") {
             continue;
         }
@@ -84,14 +93,18 @@ pub async fn sync_users(
 
         received_chunks += 1;
         if received_chunks == chunk_count {
-            break;
+            return Ok(());
         }
     }
+    }.await;
 
     {
         let mut tx_lock = data.member_chunk_tx.lock().await;
         *tx_lock = None;
     }
+
+    // Stop here on a partial member list. Otherwise the sync marks present members as off-guild.
+    result?;
 
     info!("User upsert complete. Found {} members. Beginning in_guild sync", total_found);
 
